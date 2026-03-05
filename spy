@@ -1,0 +1,185 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+ADDON="$SCRIPT_DIR/addon.py"
+PORT=8080
+FILTER=""
+JSON_MODE=0
+NO_PROXY=0
+APP_FILTER=""
+EXTRA_ARGS=()
+PROXY_SERVICE=""
+PROXY_WAS_SET=0
+
+usage() {
+    cat <<'EOF'
+spy - HTTPS/WSS Traffic Inspector
+
+Usage: spy [options]
+
+Options:
+  --port PORT        Proxy port (default: 8080)
+  --filter PATTERN   mitmproxy flow filter (e.g. "~d example.com")
+  --app NAME         Filter by app/process name (substring match, e.g. "Safari")
+  --json             Output newline-delimited JSON
+  --no-proxy         Don't set system proxy, just start the proxy server
+  -h, --help         Show this help
+
+Environment:
+  SPY_MAX_BODY       Max body size to display (default: 50000)
+
+Examples:
+  spy                          # Inspect all traffic
+  spy --filter "~d api.com"    # Only api.com traffic
+  spy --app curl               # Only traffic from curl
+  spy --app Safari             # Only Safari traffic
+  spy --json                   # JSON output for piping
+  spy --no-proxy --port 9090   # Manual proxy mode on port 9090
+EOF
+    exit 0
+}
+
+# Parse arguments
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --port)
+            PORT="$2"
+            shift 2
+            ;;
+        --filter)
+            FILTER="$2"
+            shift 2
+            ;;
+        --app)
+            APP_FILTER="$2"
+            shift 2
+            ;;
+        --json)
+            JSON_MODE=1
+            shift
+            ;;
+        --no-proxy)
+            NO_PROXY=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            ;;
+        *)
+            EXTRA_ARGS+=("$1")
+            shift
+            ;;
+    esac
+done
+
+# Check mitmproxy is installed
+if ! command -v mitmdump &>/dev/null; then
+    echo "Error: mitmproxy is not installed."
+    echo "Install it with: brew install mitmproxy"
+    exit 1
+fi
+
+# Generate CA cert if missing
+CERT="$HOME/.mitmproxy/mitmproxy-ca-cert.pem"
+if [[ ! -f "$CERT" ]]; then
+    echo "Generating mitmproxy CA certificate..."
+    mitmdump --listen-port 0 &
+    MITMPROXY_PID=$!
+    sleep 2
+    kill "$MITMPROXY_PID" 2>/dev/null || true
+    wait "$MITMPROXY_PID" 2>/dev/null || true
+fi
+
+# Trust CA cert in macOS keychain if needed
+if ! security verify-cert -c "$CERT" &>/dev/null; then
+    echo "Trusting mitmproxy CA certificate (requires sudo)..."
+    sudo security add-trusted-cert -d -p ssl -p basic \
+        -k /Library/Keychains/System.keychain "$CERT"
+fi
+
+# Build combined CA bundle (system CAs + mitmproxy CA) for CLI tools
+CA_BUNDLE="$HOME/.mitmproxy/spy-ca-bundle.pem"
+if [[ ! -f "$CA_BUNDLE" ]] || [[ "$CERT" -nt "$CA_BUNDLE" ]]; then
+    echo "Building combined CA bundle for CLI tools..."
+    security export -t certs -f pemseq -k /System/Library/Keychains/SystemRootCertificates.keychain -o "$CA_BUNDLE" 2>/dev/null
+    # Also include user-added trusted certs
+    security export -t certs -f pemseq -k /Library/Keychains/System.keychain >> "$CA_BUNDLE" 2>/dev/null || true
+    # Append mitmproxy CA
+    cat "$CERT" >> "$CA_BUNDLE"
+fi
+
+# Detect active network service
+detect_network_service() {
+    local order
+    order=$(networksetup -listnetworkserviceorder | grep -E '^\(\d+\)' | sed 's/^([0-9]*) //')
+    for service in "Wi-Fi" "Ethernet" "USB 10/100/1000 LAN"; do
+        if networksetup -getinfo "$service" 2>/dev/null | grep -q "IP address:"; then
+            echo "$service"
+            return
+        fi
+    done
+    # Fallback: try each service in order
+    while IFS= read -r line; do
+        local svc
+        svc=$(echo "$line" | sed 's/^([0-9]*) //')
+        if networksetup -getinfo "$svc" 2>/dev/null | grep -q "IP address:" 2>/dev/null; then
+            echo "$svc"
+            return
+        fi
+    done <<< "$(networksetup -listnetworkserviceorder | grep -E '^\([0-9]+\)' | sed 's/^([0-9]*) //')"
+    echo "Wi-Fi"  # last resort fallback
+}
+
+# Cleanup function — always disable proxy on exit
+cleanup() {
+    if [[ "$PROXY_WAS_SET" -eq 1 && -n "$PROXY_SERVICE" ]]; then
+        echo ""
+        echo "Restoring proxy settings for $PROXY_SERVICE..."
+        networksetup -setwebproxystate "$PROXY_SERVICE" off
+        networksetup -setsecurewebproxystate "$PROXY_SERVICE" off
+        echo "Proxy disabled."
+    fi
+}
+trap cleanup EXIT INT TERM
+
+# Set or disable system proxy
+if [[ "$NO_PROXY" -eq 0 ]]; then
+    PROXY_SERVICE=$(detect_network_service)
+    echo "Setting system proxy on $PROXY_SERVICE -> 127.0.0.1:$PORT"
+    networksetup -setwebproxy "$PROXY_SERVICE" 127.0.0.1 "$PORT"
+    networksetup -setsecurewebproxy "$PROXY_SERVICE" 127.0.0.1 "$PORT"
+    PROXY_WAS_SET=1
+else
+    # Ensure system proxy is disabled (may be left over from a previous run)
+    SVC=$(detect_network_service)
+    networksetup -setwebproxystate "$SVC" off 2>/dev/null
+    networksetup -setsecurewebproxystate "$SVC" off 2>/dev/null
+fi
+
+# Build mitmdump command
+CMD=(mitmdump -q --set flow_detail=0 -s "$ADDON" --listen-port "$PORT")
+
+if [[ -n "$FILTER" ]]; then
+    CMD+=("$FILTER")
+fi
+
+if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
+    CMD+=("${EXTRA_ARGS[@]}")
+fi
+
+export SPY_JSON="$JSON_MODE"
+export SPY_APP="$APP_FILTER"
+
+echo "Starting spy on port $PORT..."
+[[ "$NO_PROXY" -eq 0 ]] && echo "System proxy active on $PROXY_SERVICE (GUI apps)"
+[[ -n "$APP_FILTER" ]] && echo "Filtering by app: $APP_FILTER"
+echo ""
+echo "For CLI tools, run this in your terminal:"
+echo "  export http_proxy=http://127.0.0.1:$PORT https_proxy=http://127.0.0.1:$PORT SSL_CERT_FILE=$CA_BUNDLE NODE_EXTRA_CA_CERTS=$CERT"
+echo ""
+echo "Press Ctrl+C to stop and restore proxy settings."
+echo ""
+
+# Run mitmdump
+exec "${CMD[@]}"

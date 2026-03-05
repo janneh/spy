@@ -1,0 +1,14 @@
+{
+  "permissions": {
+    "allow": [
+      "WebSearch",
+      "WebFetch(domain:docs.mitmproxy.org)",
+      "WebFetch(domain:github.com)",
+      "Bash(chmod +x:*)",
+      "Bash(command:*)",
+      "Bash(brew install:*)",
+      "Bash(./spy:*)",
+      "WebFetch(domain:www.anthropic.com)"
+    ]
+  }
+}
